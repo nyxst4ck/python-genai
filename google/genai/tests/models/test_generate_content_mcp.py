@@ -345,3 +345,111 @@ def test_mcp_session_synchronous_stream_call_raises_error(client):
   with pytest.raises(errors.UnsupportedFunctionError):
     for chunk in response:
       pass
+
+import contextlib
+from unittest import mock
+from typing import Any
+
+from ... import _mcp_utils
+from ...models import AsyncModels
+
+
+@pytest.mark.asyncio
+async def test_agent_platform_mcp_stream_async_unit(client):
+    """Unit tests the Agent Platform MCP integration for streaming without the replay framework."""
+    if not client._api_client.vertexai:
+        return
+
+    # 1. Mock the MCP Session
+    class MockAgentPlatformSession(McpClientSession):
+        def __init__(self):
+            self._read_stream = None
+            self._write_stream = None
+
+        async def list_tools(self):
+            return mcp_types.ListToolsResult(
+                tools=[
+                    mcp_types.Tool(
+                        name='list_endpoints',
+                        description='Lists all serving Endpoints',
+                        inputSchema={
+                            'type': 'object',
+                            'properties': {'parent': {'type': 'string'}},
+                        },
+                    )
+                ]
+            )
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]):
+            if name == 'list_endpoints':
+                return mcp_types.CallToolResult(
+                    content=[mcp_types.TextContent(type='text', text='["endpoint-1", "endpoint-2"]')]
+                )
+
+    @contextlib.asynccontextmanager
+    async def mock_mcp_context(*args, **kwargs):
+        yield MockAgentPlatformSession()
+
+    # 2. Mock the Gemini API stream responses (simulating the AFC loop)
+    turn_1_chunk = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role='model',
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name='list_endpoints',
+                                args={'parent': 'projects/vertex-sdk-dev/locations/us-central1'}
+                            )
+                        )
+                    ]
+                )
+            )
+        ]
+    )
+
+    turn_2_chunk = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role='model',
+                    parts=[types.Part(text='You have 2 endpoints.')]
+                )
+            )
+        ]
+    )
+
+    async def mock_stream_1(*args, **kwargs):
+        yield turn_1_chunk
+
+    async def mock_stream_2(*args, **kwargs):
+        yield turn_2_chunk
+
+    with mock.patch.object(_mcp_utils, '_connect_agent_platform_mcp', side_effect=mock_mcp_context) as mock_connect_mcp:
+        with mock.patch.object(AsyncModels, '_generate_content_stream', side_effect=[mock_stream_1(), mock_stream_2()]) as mock_generate_stream:
+
+            # 3. Call generate_content_stream with the Agent Platform config
+            response_stream = await client.aio.models.generate_content_stream(
+                model='gemini-2.5-flash',
+                contents='List my endpoints.',
+                config=types.GenerateContentConfig(
+                    tools=[
+                        types.Tool(
+                            mcp_servers=[
+                                types.McpServer(name='endpoints')
+                            ]
+                        )
+                    ]
+                )
+            )
+
+            final_text = ""
+            async for chunk in response_stream:
+                if chunk.text:
+                    final_text += chunk.text
+
+
+            assert '2 endpoints' in final_text
+            mock_connect_mcp.assert_called_once_with(client._api_client, 'endpoints')
+            assert mock_generate_stream.call_count == 2
